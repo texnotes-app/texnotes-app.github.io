@@ -1,0 +1,72 @@
+# Builds the TeXnotes web version from klepo0/TeXnotes main and publishes it at
+# https://texnotes-app.github.io/, an origin of its own (no other site shares
+# its IndexedDB). Needs Settings → Pages → Source: GitHub Actions. No secrets:
+# klepo0/TeXnotes is public.
+name: Publish TeXnotes
+
+on:
+  schedule:
+    - cron: "17 * * * *" # hourly: picks up new commits on TeXnotes main
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Publish even if main has not changed
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+    steps:
+      - name: Has TeXnotes main changed since the last publish?
+        id: check
+        run: |
+          head=$(git ls-remote https://github.com/klepo0/TeXnotes.git refs/heads/main | cut -f1)
+          live=$(curl -fsS https://texnotes-app.github.io/commit.txt || true)
+          echo "main $head, published ${live:-nothing}"
+          if [ "$head" != "$live" ] || [ "${{ inputs.force }}" = "true" ]; then echo changed=true >> "$GITHUB_OUTPUT"; else echo changed=false >> "$GITHUB_OUTPUT"; fi
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        if: steps.check.outputs.changed == 'true'
+        with:
+          repository: klepo0/TeXnotes
+          ref: ${{ steps.check.outputs.head }}
+      - uses: actions/setup-node@v7
+        if: steps.check.outputs.changed == 'true'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Build the web version
+        if: steps.check.outputs.changed == 'true'
+        working-directory: app
+        run: |
+          npm ci
+          npm run build:web
+          echo "${{ steps.check.outputs.head }}" > dist-web/commit.txt
+      - uses: actions/upload-pages-artifact@v4
+        if: steps.check.outputs.changed == 'true'
+        with:
+          path: app/dist-web
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
