@@ -2,6 +2,11 @@
 # https://texnotes-app.github.io/, an origin of its own (no other site shares
 # its IndexedDB). Needs Settings → Pages → Source: GitHub Actions. No secrets:
 # klepo0/TeXnotes is public.
+#
+# A commit goes live only after TeXnotes CI (ci.yml, push to main) has passed
+# on that exact commit, including the web version end-to-end step. While CI is
+# pending or failing, the site stays as it is and the next hourly run checks
+# again.
 name: Publish TeXnotes
 
 on:
@@ -10,14 +15,12 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: Publish even if main has not changed
+        description: Publish even if main has not changed (CI must still pass)
         type: boolean
         default: false
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
@@ -27,43 +30,100 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     outputs:
-      changed: ${{ steps.check.outputs.changed }}
+      publish: ${{ steps.ci.outputs.publish }}
     steps:
-      - name: Has TeXnotes main changed since the last publish?
+      - name: Find TeXnotes main and compare with the published commit
         id: check
+        shell: bash
+        env:
+          FORCE: ${{ inputs.force }}
         run: |
-          head=$(git ls-remote https://github.com/klepo0/TeXnotes.git refs/heads/main | cut -f1)
-          live=$(curl -fsS https://texnotes-app.github.io/commit.txt || true)
+          set -euo pipefail
+          refs=$(git ls-remote --exit-code https://github.com/klepo0/TeXnotes.git refs/heads/main)
+          [ "$(printf '%s\n' "$refs" | wc -l)" -eq 1 ] || { echo "::error::expected one main ref, got: $refs"; exit 1; }
+          head=$(printf '%s\n' "$refs" | cut -f1)
+          [[ "$head" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::main did not resolve to a commit: '$head'"; exit 1; }
+          live=$(curl -fsS https://texnotes-app.github.io/commit.txt 2>/dev/null | tr -d '[:space:]' || true)
           echo "main $head, published ${live:-nothing}"
-          if [ "$head" != "$live" ] || [ "${{ inputs.force }}" = "true" ]; then echo changed=true >> "$GITHUB_OUTPUT"; else echo changed=false >> "$GITHUB_OUTPUT"; fi
+          if [ "$head" != "$live" ] || [ "${FORCE:-false}" = "true" ]; then changed=true; else changed=false; fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
           echo "head=$head" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v7
+
+      - name: Has TeXnotes CI passed on this commit?
+        id: ci
         if: steps.check.outputs.changed == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.check.outputs.head }}
+        run: |
+          set -euo pipefail
+          run=$(gh api "repos/klepo0/TeXnotes/actions/workflows/ci.yml/runs?head_sha=$HEAD_SHA&event=push&branch=main&per_page=1" \
+            --jq '.workflow_runs[0] // empty | "\(.id) \(.status) \(.conclusion)"')
+          if [ -z "$run" ]; then
+            echo "::notice::No CI run yet for $HEAD_SHA; leaving the site as it is."
+            echo "publish=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          read -r id status conclusion <<< "$run"
+          echo "CI run $id: $status / $conclusion"
+          if [ "$status" != completed ] || [ "$conclusion" != success ]; then
+            echo "::notice::TeXnotes CI for $HEAD_SHA is $status / $conclusion; leaving the site as it is."
+            echo "publish=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          e2e=$(gh api "repos/klepo0/TeXnotes/actions/runs/$id/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.name == "frontend") | .steps[] | select(.name == "Web version end to end") | .conclusion] | first // "missing"')
+          if [ "$e2e" != success ]; then
+            echo "::error::CI run $id passed but its web end-to-end step is '$e2e'; not publishing."
+            exit 1
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        if: steps.ci.outputs.publish == 'true'
         with:
           repository: klepo0/TeXnotes
           ref: ${{ steps.check.outputs.head }}
+
+      - name: Check the checked-out commit
+        if: steps.ci.outputs.publish == 'true'
+        shell: bash
+        env:
+          HEAD_SHA: ${{ steps.check.outputs.head }}
+        run: |
+          got=$(git rev-parse HEAD)
+          [ "$got" = "$HEAD_SHA" ] || { echo "::error::checked out $got, expected $HEAD_SHA"; exit 1; }
+
       - uses: actions/setup-node@v7
-        if: steps.check.outputs.changed == 'true'
+        if: steps.ci.outputs.publish == 'true'
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: app/package-lock.json
+
       - name: Build the web version
-        if: steps.check.outputs.changed == 'true'
+        if: steps.ci.outputs.publish == 'true'
         working-directory: app
+        shell: bash
+        env:
+          HEAD_SHA: ${{ steps.check.outputs.head }}
         run: |
+          set -euo pipefail
           npm ci
           npm run build:web
-          echo "${{ steps.check.outputs.head }}" > dist-web/commit.txt
+          echo "$HEAD_SHA" > dist-web/commit.txt
+
       - uses: actions/upload-pages-artifact@v4
-        if: steps.check.outputs.changed == 'true'
+        if: steps.ci.outputs.publish == 'true'
         with:
           path: app/dist-web
 
   deploy:
     needs: build
-    if: needs.build.outputs.changed == 'true'
+    if: needs.build.outputs.publish == 'true'
     runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
